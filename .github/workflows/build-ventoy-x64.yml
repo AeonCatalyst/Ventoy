@@ -11,8 +11,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     env:
-      CFLAGS: "-O2 -std=gnu17 -fcommon -fpermissive -fcf-protection=none -Wno-error"
-      CXXFLAGS: "-O2 -std=gnu++14 -fpermissive -fcf-protection=none -Wno-error"
+      CFLAGS: "-O2 -std=gnu17 -fcommon -fpermissive -fcf-protection=none -Wno-error -Wno-use-after-free -Wno-vla-parameter"
+      CXXFLAGS: "-O2 -std=gnu++14 -fpermissive -fcf-protection=none -Wno-error -Wno-use-after-free -Wno-vla-parameter"
 
     steps:
       - name: Checkout repository
@@ -127,17 +127,17 @@ jobs:
             esac
           done
           if [ "$is_cxx" -eq 1 ]; then
-            exec /usr/bin/gcc -std=gnu++14 -fpermissive -fcf-protection=none -Wno-error "$@"
+            exec /usr/bin/gcc -std=gnu++14 -fpermissive -fcf-protection=none "$@" -Wno-error -Wno-use-after-free -Wno-vla-parameter
           elif [ "$is_diet" -eq 1 ]; then
-            exec /usr/bin/gcc -no-pie -fno-pie -fno-stack-protector -fcf-protection=none -std=gnu17 -fcommon -fpermissive -Wno-error "$@"
+            exec /usr/bin/gcc -no-pie -fno-pie -fno-stack-protector -fcf-protection=none -std=gnu17 -fcommon -fpermissive "$@" -Wno-error -Wno-use-after-free -Wno-vla-parameter
           else
-            exec /usr/bin/gcc -std=gnu17 -fcommon -fpermissive -fcf-protection=none -Wno-error "$@"
+            exec /usr/bin/gcc -std=gnu17 -fcommon -fpermissive -fcf-protection=none "$@" -Wno-error -Wno-use-after-free -Wno-vla-parameter
           fi
           EOF
 
           sudo tee /opt/modern-wrap/bin/g++ >/dev/null <<'EOF'
           #!/usr/bin/env bash
-          exec /usr/bin/g++ -std=gnu++14 -fpermissive -fcf-protection=none -Wno-error "$@"
+          exec /usr/bin/g++ -std=gnu++14 -fpermissive -fcf-protection=none "$@" -Wno-error -Wno-use-after-free -Wno-vla-parameter
           EOF
           sudo chmod +x /opt/modern-wrap/bin/gcc /opt/modern-wrap/bin/g++
           sudo ln -sf /opt/modern-wrap/bin/gcc /opt/modern-wrap/bin/cc
@@ -195,7 +195,7 @@ jobs:
               exec /opt/modern-wrap/bin/stub-cc "$@"
             fi
           done
-          exec /usr/bin/musl-gcc -std=gnu17 -fcommon -fpermissive -fcf-protection=none -Wno-error "$@"
+          exec /usr/bin/musl-gcc -std=gnu17 -fcommon -fpermissive -fcf-protection=none "$@" -Wno-error -Wno-use-after-free -Wno-vla-parameter
           EOF
           sudo chmod +x /usr/local/musl/bin/musl-gcc
           sudo ln -sf /usr/lib/x86_64-linux-musl/* /usr/local/musl/lib/ 2>/dev/null || true
@@ -319,14 +319,15 @@ jobs:
               raw = re.sub(r'\\\n\s*', ' ', edk.read_text())
               out = ["set -e"]
               for line in raw.splitlines():
-                  # Apply BaseTools & GccBase.lds patches AFTER edk2_mod is copied (right before make -C BaseTools)
                   if "make -C BaseTools" in line:
                       out.append("cat /opt/py314-shim/py314_compat.py >> BaseTools/Source/Python/sitecustomize.py")
                       out.append("find BaseTools/Source/Python -name '*.py' -exec sed -i 's/\\.tostring()/\\.tobytes()/g; s/\\.fromstring(/\\.frombytes(/g' {} +")
                       out.append("find BaseTools -type f -exec sed -i 's/-Werror/-Wno-error/g' {} +")
                       out.append("sed -i 's/Source\\/Python Tests/Source\\/Python/g' BaseTools/GNUmakefile")
-                      out.append("sed -i 's/BUILD_CFLAGS =/BUILD_CFLAGS = -std=gnu17 -fcommon -fpermissive -Wno-error /g' BaseTools/Source/C/Makefiles/header.makefile")
-                      out.append("sed -i 's/BUILD_CXXFLAGS =/BUILD_CXXFLAGS = -std=gnu++14 -fpermissive -Wno-error /g' BaseTools/Source/C/Makefiles/header.makefile")
+                      out.append("sed -i 's/BUILD_CFLAGS =/BUILD_CFLAGS = -std=gnu17 -fcommon -fpermissive /g' BaseTools/Source/C/Makefiles/header.makefile")
+                      out.append("sed -i 's/BUILD_CXXFLAGS =/BUILD_CXXFLAGS = -std=gnu++14 -fpermissive /g' BaseTools/Source/C/Makefiles/header.makefile")
+                      out.append("sed -i 's/\\$\\(BUILD_CFLAGS\\)/\\$(BUILD_CFLAGS) -Wno-error -Wno-use-after-free -Wno-vla-parameter/g' BaseTools/Source/C/Makefiles/footer.makefile")
+                      out.append("sed -i 's/\\$\\(BUILD_CXXFLAGS\\)/\\$(BUILD_CXXFLAGS) -Wno-error -Wno-use-after-free -Wno-vla-parameter/g' BaseTools/Source/C/Makefiles/footer.makefile")
                       out.append("sed -i 's|/DISCARD/ {|/DISCARD/ { *(.note.gnu.property)|g; s/\\*(\\.sbat\\([^)]*\\))/KEEP(*(.sbat\\1))/g' BaseTools/Scripts/GccBase.lds")
                       out.append("sed -i 's/-Werror/-Wno-error/g; s/--fatal-warnings/--no-warn-execstack/g; s/-flto/-fno-lto/g' BaseTools/Conf/tools_def.template")
                       out.append("sed -i 's/GCC5_X64_CC_FLAGS            =/GCC5_X64_CC_FLAGS            = -fno-lto -Wno-error -fcf-protection=none -Wa,-mrelax-relocations=no /g' BaseTools/Conf/tools_def.template")
