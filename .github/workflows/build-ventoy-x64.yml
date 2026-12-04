@@ -49,16 +49,28 @@ jobs:
           fetch "https://codeload.github.com/tianocore/edk2/zip/edk2-stable201911" "edk2-edk2-stable201911.zip" "EDK2/edk2-edk2-stable201911.zip"
           fetch "https://github.com/ventoy/vtoytoolchain/releases/download/1.0/dietlibc-0.34.tar.xz" "dietlibc-0.34.tar.xz" "DOC/dietlibc-0.34.tar.xz"
 
-      - name: Patch Ventoy for modern GCC, Python 3.12+, Binutils, and x64 UEFI-only
+      - name: Patch Ventoy for modern GCC, Python 3.14, Binutils, and x64 UEFI-only
         run: |
           python3 - <<'PY'
           from pathlib import Path
           import re
 
-          # 1. Fail immediately if any internal build/pack step errors out
+          # 1. Fail loudly with tail of build.log on error, and skip LiveCD build
           aio = Path("INSTALL/all_in_one.sh")
           if aio.exists():
-              aio.write_text(re.sub(r'^(#!.*\n)', r'\1set -e\n', aio.read_text(), count=1))
+              lines = []
+              for line in aio.read_text().splitlines():
+                  if "livecd" in line.lower() and not line.strip().startswith("#"):
+                      lines.append(f": # skipped LiveCD step: {line}")
+                  else:
+                      lines.append(line)
+              text = "\n".join(lines) + "\n"
+              trap_header = (
+                  "set -e\n"
+                  "trap 'echo \"=== FAILED AT LINE $LINENO ===\"; [ -f ../DOC/build.log ] && tail -n 100 ../DOC/build.log >&2' ERR\n"
+              )
+              text = re.sub(r'^(#!.*\n)', r'\1' + trap_header, text, count=1)
+              aio.write_text(text)
 
           # 2. DOC/prepare_env.sh: Set up GCC/musl/diet wrappers with -fpermissive & -no-pie
           prep = Path("DOC/prepare_env.sh")
@@ -126,7 +138,7 @@ jobs:
           fi
           """)
 
-          # 3. GRUB2: Allow make distclean on clean trees, compile x86_64-efi only, strip .note.gnu.property
+          # 3. GRUB2: x86_64-efi only + strip .note.gnu.property from both .mod files and kernel.img
           grub = Path("GRUB2/buildgrub.sh")
           if grub.exists():
               raw = re.sub(r'\\\n\s*', ' ', grub.read_text())
@@ -143,8 +155,10 @@ jobs:
                   if "tar -xf" in line or "tar xf" in line:
                       out.append(line)
                       out.append(
-                          "sed -i 's/--only-keep-debug/--only-keep-debug -R .note.gnu.property/g; s/-O binary/-O binary -R .note.gnu.property/g' "
-                          "grub-2.04/gentpl.py grub-2.04/Makefile.in grub-2.04/grub-core/Makefile.in 2>/dev/null || true"
+                          "sed -i 's/-R \\.note /-R .note -R .note.gnu.property /g; "
+                          "s/--only-keep-debug/--only-keep-debug -R .note.gnu.property/g; "
+                          "s/-O binary/-O binary -R .note.gnu.property/g' "
+                          "grub-2.04/Makefile.in grub-2.04/grub-core/Makefile.in 2>/dev/null || true"
                       )
                       continue
                   if "configure" in line and "--target=" in line:
@@ -165,7 +179,7 @@ jobs:
                   out.append(line)
               grub.write_text("\n".join(out) + "\n")
 
-          # 4. EDK2: GCC48 -> GCC5, X64 only, Python 3.8-3.12+ fixes, disable -Werror & --fatal-warnings
+          # 4. EDK2: GCC48 -> GCC5, X64 only, Python 3.14 fixes, disable relax relocations & .note.gnu.property
           for edk_file in sorted(Path("EDK2").glob("*.sh")):
               edk_file.write_text(edk_file.read_text().replace("GCC48", "GCC5"))
 
@@ -177,21 +191,32 @@ jobs:
                       out.append(line)
                       out.append(
                           "find edk2-edk2-stable201911/BaseTools/Source/Python -name '*.py' -exec "
-                          "sed -i \"s/\\.tostring()/\\.tobytes()/g; s/time\\.clock()/time.perf_counter()/g; s/SafeConfigParser/ConfigParser/g; s/'ucs-2'/'utf-16le'/g; s/\\\"ucs-2\\\"/\\\"utf-16le\\\"/g\" {} +"
+                          "sed -i \"s/\\.tostring()/\\.tobytes()/g; s/time\\.clock()/time.perf_counter()/g; "
+                          "s/SafeConfigParser/ConfigParser/g; s/\\.readfp(/\\.read_file(/g; "
+                          "s/collections\\.Iterable/collections.abc.Iterable/g; "
+                          "s/collections\\.MutableMapping/collections.abc.MutableMapping/g; "
+                          "s/collections\\.Mapping/collections.abc.Mapping/g; "
+                          "s/'ucs-2'/'utf-16le'/g; s/\\\"ucs-2\\\"/\\\"utf-16le\\\"/g\" {} +"
                       )
                       out.append(
                           "find edk2-edk2-stable201911/BaseTools -type f -exec "
                           "sed -i 's/-Werror/-Wno-error/g' {} +"
                       )
                       out.append(
-                          "sed -i 's/BUILD_CFLAGS =/BUILD_CFLAGS = -std=gnu17 -fcommon -fpermissive -Wno-error /g; s/BUILD_CXXFLAGS =/BUILD_CXXFLAGS = -std=gnu++14 -fpermissive -Wno-error /g' "
+                          "sed -i 's/BUILD_CFLAGS =/BUILD_CFLAGS = -std=gnu17 -fcommon -fpermissive -Wno-error /g; "
+                          "s/BUILD_CXXFLAGS =/BUILD_CXXFLAGS = -std=gnu++14 -fpermissive -Wno-error /g' "
                           "edk2-edk2-stable201911/BaseTools/Source/C/Makefiles/header.makefile"
+                      )
+                      out.append(
+                          "sed -i 's|/DISCARD/ {|/DISCARD/ { *(.note.gnu.property)|g' "
+                          "edk2-edk2-stable201911/BaseTools/Scripts/GccBase.lds"
                       )
                       continue
                   if "edksetup.sh" in line:
                       out.append(line)
                       out.append(
-                          "sed -i 's/-Werror/-Wno-error/g; s/--fatal-warnings/--no-warn-execstack/g; s/GCC5_X64_CC_FLAGS            =/GCC5_X64_CC_FLAGS            = -Wno-error -fcf-protection=none /g' "
+                          "sed -i 's/-Werror/-Wno-error/g; s/--fatal-warnings/--no-warn-execstack/g; "
+                          "s/GCC5_X64_CC_FLAGS            =/GCC5_X64_CC_FLAGS            = -Wno-error -fcf-protection=none -Wa,-mrelax-relocations=no /g' "
                           "Conf/tools_def.txt 2>/dev/null || true"
                       )
                       continue
