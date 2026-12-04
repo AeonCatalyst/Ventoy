@@ -11,8 +11,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     env:
-      CFLAGS: "-O2 -std=gnu17 -fcommon -fpermissive -Wno-error"
-      CXXFLAGS: "-O2 -std=gnu++14 -fpermissive -Wno-error"
+      CFLAGS: "-O2 -std=gnu17 -fcommon -fpermissive -fcf-protection=none -Wno-error"
+      CXXFLAGS: "-O2 -std=gnu++14 -fpermissive -fcf-protection=none -Wno-error"
 
     steps:
       - name: Checkout repository
@@ -76,15 +76,15 @@ jobs:
             esac
           done
           if [ "$is_cxx" -eq 1 ]; then
-            exec /usr/bin/gcc -std=gnu++14 -fpermissive -Wno-error "$@"
+            exec /usr/bin/gcc -std=gnu++14 -fpermissive -fcf-protection=none -Wno-error "$@"
           else
-            exec /usr/bin/gcc -std=gnu17 -fcommon -fpermissive -Wno-error "$@"
+            exec /usr/bin/gcc -std=gnu17 -fcommon -fpermissive -fcf-protection=none -Wno-error "$@"
           fi
           WRAP
 
           sudo tee /opt/modern-wrap/bin/g++ >/dev/null <<'WRAP'
           #!/usr/bin/env bash
-          exec /usr/bin/g++ -std=gnu++14 -fpermissive -Wno-error "$@"
+          exec /usr/bin/g++ -std=gnu++14 -fpermissive -fcf-protection=none -Wno-error "$@"
           WRAP
           sudo chmod +x /opt/modern-wrap/bin/gcc /opt/modern-wrap/bin/g++
 
@@ -92,7 +92,7 @@ jobs:
           sudo mkdir -p /usr/local/musl/bin /usr/local/musl/lib /usr/local/musl/include
           sudo tee /usr/local/musl/bin/musl-gcc >/dev/null <<'WRAP'
           #!/usr/bin/env bash
-          exec /usr/bin/musl-gcc -std=gnu17 -fcommon -fpermissive -Wno-error "$@"
+          exec /usr/bin/musl-gcc -std=gnu17 -fcommon -fpermissive -fcf-protection=none -Wno-error "$@"
           WRAP
           sudo chmod +x /usr/local/musl/bin/musl-gcc
           sudo ln -sf /usr/lib/x86_64-linux-musl/* /usr/local/musl/lib/ 2>/dev/null || true
@@ -126,13 +126,20 @@ jobs:
           fi
           """)
 
-          # 3. GRUB2: Flatten backslash continuations first so configure lines are single-line
+          # 3. GRUB2: Allow make distclean on clean trees, compile x86_64-efi only, strip .note.gnu.property
           grub = Path("GRUB2/buildgrub.sh")
           if grub.exists():
               raw = re.sub(r'\\\n\s*', ' ', grub.read_text())
               out = ["set -e"]
               skip_block = False
               for line in raw.splitlines():
+                  if "build grub2 for" in line:
+                      skip_block = False
+                      out.append(line)
+                      continue
+                  if "make distclean" in line or "make clean" in line:
+                      out.append(f"{line.strip()} 2>/dev/null || true")
+                      continue
                   if "tar -xf" in line or "tar xf" in line:
                       out.append(line)
                       out.append(
@@ -143,11 +150,7 @@ jobs:
                   if "configure" in line and "--target=" in line:
                       if "--target=x86_64" in line and "efi" in line:
                           skip_block = False
-                          line = line.replace(
-                              "configure",
-                              'configure --disable-werror TARGET_CFLAGS="-Os -std=gnu17 -fcommon -fpermissive -fno-stack-protector -fno-PIE -no-pie -mno-red-zone -fcf-protection=none -Wno-error" TARGET_LDFLAGS="-no-pie -Wl,--build-id=none" HOST_CFLAGS="-O2 -std=gnu17 -fcommon -fpermissive -Wno-error"',
-                          )
-                          out.append(line)
+                          out.append(line.replace("configure", "configure --disable-werror"))
                       else:
                           skip_block = True
                           out.append(": # skipped non-x64 configure")
@@ -174,7 +177,7 @@ jobs:
                       out.append(line)
                       out.append(
                           "find edk2-edk2-stable201911/BaseTools/Source/Python -name '*.py' -exec "
-                          "sed -i \"s/\\.tostring()/\\.tobytes()/g; s/time\\.clock()/time.perf_counter()/g; s/'ucs-2'/'utf-16le'/g; s/\\\"ucs-2\\\"/\\\"utf-16le\\\"/g\" {} +"
+                          "sed -i \"s/\\.tostring()/\\.tobytes()/g; s/time\\.clock()/time.perf_counter()/g; s/SafeConfigParser/ConfigParser/g; s/'ucs-2'/'utf-16le'/g; s/\\\"ucs-2\\\"/\\\"utf-16le\\\"/g\" {} +"
                       )
                       out.append(
                           "find edk2-edk2-stable201911/BaseTools -type f -exec "
