@@ -1,4 +1,4 @@
-name: Ventoy CI (x64 UEFI Only)
+name: Ventoy CI (Native Ubuntu Latest - x64 UEFI Only)
 
 on:
   push:
@@ -10,44 +10,97 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      CFLAGS: "-O2 -std=gnu17 -Wno-implicit-function-declaration"
+      CXXFLAGS: "-O2 -std=gnu++17"
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Patch build scripts and Dockerfile for x64 UEFI-only target
+      - name: Install modern native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential gcc-multilib nasm acpica-tools \
+            musl-tools musl-dev \
+            uuid-dev libssl-dev zlib1g-dev libfreetype-dev \
+            libdevmapper-dev libfuse-dev libpcap-dev libgtk-3-dev \
+            xorriso genisoimage dos2unix autoconf automake libtool pkg-config \
+            python3 python-is-python3 curl unzip xz-utils zip
+
+      - name: Cache upstream source archives
+        uses: actions/cache@v4
+        with:
+          path: .build-cache
+          key: ventoy-native-sources-v1
+
+      - name: Download required upstream archives
+        run: |
+          set -e
+          mkdir -p .build-cache
+          fetch() {
+            local url="$1" file="$2" dest="$3"
+            [ -f ".build-cache/$file" ] || curl -fL --retry 3 "$url" -o ".build-cache/$file"
+            cp -f ".build-cache/$file" "$dest"
+          }
+          fetch "https://ftp.gnu.org/gnu/grub/grub-2.04.tar.xz" "grub-2.04.tar.xz" "GRUB2/grub-2.04.tar.xz"
+          fetch "https://codeload.github.com/tianocore/edk2/zip/edk2-stable201911" "edk2-edk2-stable201911.zip" "EDK2/edk2-edk2-stable201911.zip"
+          fetch "https://github.com/ventoy/vtoytoolchain/releases/download/1.0/dietlibc-0.34.tar.xz" "dietlibc-0.34.tar.xz" "DOC/dietlibc-0.34.tar.xz"
+
+      - name: Patch Ventoy for modern GCC, Python 3.12+, Binutils, and x64 UEFI-only
         run: |
           python3 - <<'PY'
           from pathlib import Path
           import re
 
-          # 0. Ensure CentOS 7 vault mirrors are used if Dockerfile builds from centos:7
-          dockerfile = Path("Dockerfile")
-          if dockerfile.exists():
-              df = dockerfile.read_text()
-              if "centos:7" in df and "vault.centos.org" not in df:
-                  df = df.replace(
-                      "RUN yum",
-                      "RUN sed -i -e 's/^mirrorlist/#mirrorlist/g' -e 's/^#baseurl=http:\\/\\/mirror.centos.org/baseurl=http:\\/\\/vault.centos.org/g' /etc/yum.repos.d/CentOS-*.repo && yum",
-                      1,
-                  )
-                  dockerfile.write_text(df)
-
-          # 1. Fail loudly if any internal build/pack step errors out
+          # 1. Fail immediately if any build step errors out
           aio = Path("INSTALL/all_in_one.sh")
           if aio.exists():
-              text = aio.read_text()
-              text = re.sub(r'^(#!.*\n)', r'\1set -e\n', text, count=1)
-              aio.write_text(text)
+              aio.write_text(re.sub(r'^(#!.*\n)', r'\1set -e\n', aio.read_text(), count=1))
 
-          # 2. GRUB2: compile ONLY --target=x86_64 --with-platform=efi, keep cd pairs intact
+          # 2. DOC/prepare_env.sh: Use system modern musl-gcc and x86_64-only dietlibc (with C17 flag)
+          prep = Path("DOC/prepare_env.sh")
+          if prep.exists():
+              prep.write_text("""#!/usr/bin/env bash
+          set -e
+          # Link Ubuntu's modern musl toolchain into /usr/local/musl where Ventoy expects it
+          sudo mkdir -p /usr/local/musl/bin /usr/local/musl/lib /usr/local/musl/include
+          sudo ln -sf /usr/bin/musl-gcc /usr/local/musl/bin/musl-gcc
+          sudo ln -sf /usr/lib/x86_64-linux-musl/* /usr/local/musl/lib/ 2>/dev/null || true
+          sudo ln -sf /usr/include/x86_64-linux-musl/* /usr/local/musl/include/ 2>/dev/null || true
+
+          # Build x86_64 dietlibc only (skip 32-bit bin-i386 which breaks on modern 64-bit kernel headers)
+          if [ -f dietlibc-0.34.tar.xz ] && [ ! -d /opt/diet64 ]; then
+            tar -xf dietlibc-0.34.tar.xz
+            cd dietlibc-0.34
+            sed -i 's/-Os/-Os -std=gnu17/g' Makefile
+            make -j"$(nproc)" ARCH=x86_64
+            sudo make install ARCH=x86_64 prefix=/opt/diet64
+            cd ..
+          fi
+          """)
+
+          # 3. GRUB2: x86_64-efi only + modern GCC C17 + Binutils .note.gnu.property strip fix
           grub = Path("GRUB2/buildgrub.sh")
           if grub.exists():
               out = []
               skip_make = False
               for line in grub.read_text().splitlines():
+                  if "tar -xf" in line or "tar xf" in line:
+                      out.append(line)
+                      out.append(
+                          "find grub-2.04 -name '*.in' -o -name 'gentpl.py' | xargs -r "
+                          "sed -i 's/--only-keep-debug/--only-keep-debug -R .note.gnu.property/g; s/-O binary/-O binary -R .note.gnu.property/g'"
+                      )
+                      continue
                   if "configure" in line and "--target=" in line:
                       if "--target=x86_64" in line and "efi" in line:
                           skip_make = False
+                          line = line.replace(
+                              "configure",
+                              'configure --disable-werror TARGET_CFLAGS="-Os -std=gnu17 -fno-stack-protector -mno-red-zone" HOST_CFLAGS="-O2 -std=gnu17"',
+                          )
                           out.append(line)
                       else:
                           skip_make = True
@@ -65,11 +118,28 @@ jobs:
                   out.append(line)
               grub.write_text("\n".join(out) + "\n")
 
-          # 3. EDK2: compile ONLY -a X64, create dummy .efi files so ventoy_pack.sh copy checks pass
+          # 4. EDK2: Switch GCC48 -> GCC5, X64 only, Python 3.9+ BaseTools fixes, and GCC C17 flags
+          for edk_file in ("EDK2/build.sh", "EDK2/buildedk.sh"):
+              p = Path(edk_file)
+              if p.exists():
+                  txt = p.read_text().replace("GCC48", "GCC5")
+                  p.write_text(txt)
+
           edk = Path("EDK2/buildedk.sh")
           if edk.exists():
               out = []
               for line in edk.read_text().splitlines():
+                  if "unzip" in line:
+                      out.append(line)
+                      out.append(
+                          "find edk2-edk2-stable201911/BaseTools/Source/Python -name '*.py' -exec "
+                          "sed -i \"s/\\.tostring()/\\.tobytes()/g; s/'ucs-2'/'utf-16le'/g; s/\\\"ucs-2\\\"/\\\"utf-16le\\\"/g\" {} +"
+                      )
+                      out.append(
+                          "sed -i 's/BUILD_CFLAGS =/BUILD_CFLAGS = -std=gnu17 -Wno-error /g' "
+                          "edk2-edk2-stable201911/BaseTools/Source/C/Makefiles/header.makefile"
+                      )
+                      continue
                   if re.search(r'\bbuild\b.*-a\s+(IA32|AARCH64|MIPS64)', line):
                       out.append(": # skipped non-x64 EDK2 build")
                   else:
@@ -78,12 +148,19 @@ jobs:
               out.append("for f in BOOTIA32.EFI BOOTAA64.EFI BOOTMIPS.EFI; do [ -f INSTALL/$f ] || touch INSTALL/$f; done")
               edk.write_text("\n".join(out) + "\n")
 
-          # 4. IPXE: skip Legacy BIOS ipxe.krn build and provide dummy file
+          # 5. GCC 14+ implicit declaration fix in vtoycli fat_io_lib
+          fat_c = Path("vtoycli/fat_io_lib/fat_filelib.c")
+          if fat_c.exists():
+              txt = fat_c.read_text()
+              if '#include "fat_format.h"' not in txt:
+                  txt = txt.replace('#include "fat_cache.h"', '#include "fat_cache.h"\n#include "fat_format.h"')
+                  fat_c.write_text(txt)
+
+          # 6. Skip Legacy BIOS iPXE & stub MBR boot sectors for ventoy_pack.sh
           ipxe = Path("IPXE/buildipxe.sh")
           if ipxe.exists():
-              ipxe.write_text("#!/bin/sh\nmkdir -p src/bin\ntouch ipxe.krn src/bin/ipxe.krn\n")
+              ipxe.write_text("#!/usr/bin/env bash\nmkdir -p src/bin\ntouch ipxe.krn src/bin/ipxe.krn\n")
 
-          # 5. Pack script: stub i386-pc MBR/core images and non-x64 grub folders
           pack = Path("INSTALL/ventoy_pack.sh")
           if pack.exists():
               text = re.sub(r'\\\n\s*', ' ', pack.read_text())
@@ -103,8 +180,12 @@ jobs:
               pack.write_text(stub_setup + text)
           PY
 
-      - name: Run docker compose up
-        run: docker compose up --abort-on-container-exit
+      - name: Prepare environment and compile Ventoy natively
+        run: |
+          set -e
+          export PATH="/usr/local/musl/bin:/opt/diet64/bin:$PATH"
+          (cd DOC && bash prepare_env.sh)
+          (cd INSTALL && bash all_in_one.sh CI)
 
       - name: Show tail of build.log
         if: always()
@@ -116,8 +197,6 @@ jobs:
       - name: Strip non-x64 binaries from release archives
         run: |
           set -e
-          sudo chown -R "$USER:$USER" INSTALL DOC
-
           for f in INSTALL/ventoy-*-linux.tar.gz; do
             [ -f "$f" ] || continue
             tmp=$(mktemp -d)
