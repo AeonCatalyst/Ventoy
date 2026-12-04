@@ -23,6 +23,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             build-essential gcc-multilib nasm acpica-tools bison flex \
+            autopoint gettext squashfs-tools \
             musl-tools musl-dev \
             uuid-dev libssl-dev zlib1g-dev libfreetype-dev \
             libdevmapper-dev libfuse-dev libpcap-dev libgtk-3-dev \
@@ -65,7 +66,6 @@ jobs:
               prep.write_text("""#!/usr/bin/env bash
           set -e
 
-          # Global GCC/G++ compatibility wrappers so sub-Makefiles that overwrite CFLAGS still build cleanly
           sudo mkdir -p /opt/modern-wrap/bin
           sudo tee /opt/modern-wrap/bin/gcc >/dev/null <<'WRAP'
           #!/usr/bin/env bash
@@ -110,7 +110,7 @@ jobs:
 
             tar -xf dietlibc-0.34.tar.xz
             cd dietlibc-0.34
-            PATH="/tmp/diet-gcc-wrap:$PATH" make -j"$(nproc)" ARCH=x86_64
+            PATH="/tmp/diet-gcc-wrap:$PATH" make -j"$(nproc)" ARCH=x86_64 prefix=/opt/diet64
             sudo PATH="/tmp/diet-gcc-wrap:$PATH" make install ARCH=x86_64 prefix=/opt/diet64
             cd ..
             rm -rf /tmp/diet-gcc-wrap
@@ -126,39 +126,38 @@ jobs:
           fi
           """)
 
-          # 3. GRUB2: x86_64-efi only + C17/fcommon/fpermissive + strip .note.gnu.property in Makefile.in only
+          # 3. GRUB2: Flatten backslash continuations first so configure lines are single-line
           grub = Path("GRUB2/buildgrub.sh")
           if grub.exists():
-              out = []
-              skip_make = False
-              for line in grub.read_text().splitlines():
+              raw = re.sub(r'\\\n\s*', ' ', grub.read_text())
+              out = ["set -e"]
+              skip_block = False
+              for line in raw.splitlines():
                   if "tar -xf" in line or "tar xf" in line:
                       out.append(line)
                       out.append(
-                          "find grub-2.04 -name 'Makefile.in' -exec "
-                          "sed -i 's/--only-keep-debug/--only-keep-debug -R .note.gnu.property/g; s/-O binary/-O binary -R .note.gnu.property/g' {} +"
+                          "sed -i 's/--only-keep-debug/--only-keep-debug -R .note.gnu.property/g; s/-O binary/-O binary -R .note.gnu.property/g' "
+                          "grub-2.04/gentpl.py grub-2.04/Makefile.in grub-2.04/grub-core/Makefile.in 2>/dev/null || true"
                       )
                       continue
                   if "configure" in line and "--target=" in line:
                       if "--target=x86_64" in line and "efi" in line:
-                          skip_make = False
+                          skip_block = False
                           line = line.replace(
                               "configure",
-                              'configure --disable-werror TARGET_CFLAGS="-Os -std=gnu17 -fcommon -fpermissive -fno-stack-protector -mno-red-zone -fcf-protection=none -Wno-error" HOST_CFLAGS="-O2 -std=gnu17 -fcommon -fpermissive -Wno-error"',
+                              'configure --disable-werror TARGET_CFLAGS="-Os -std=gnu17 -fcommon -fpermissive -fno-stack-protector -fno-PIE -no-pie -mno-red-zone -fcf-protection=none -Wno-error" TARGET_LDFLAGS="-no-pie -Wl,--build-id=none" HOST_CFLAGS="-O2 -std=gnu17 -fcommon -fpermissive -Wno-error"',
                           )
                           out.append(line)
                       else:
-                          skip_make = True
+                          skip_block = True
                           out.append(": # skipped non-x64 configure")
                       continue
-                  if skip_make:
+                  if skip_block:
                       if line.strip().startswith("cd "):
-                          skip_make = False
+                          skip_block = False
                           out.append(line)
-                      elif line.strip().startswith("make"):
-                          out.append(": # skipped non-x64 make")
                       else:
-                          out.append(line)
+                          out.append(": # skipped non-x64 step")
                       continue
                   out.append(line)
               grub.write_text("\n".join(out) + "\n")
@@ -169,7 +168,7 @@ jobs:
 
           edk = Path("EDK2/buildedk.sh")
           if edk.exists():
-              out = []
+              out = ["set -e"]
               for line in edk.read_text().splitlines():
                   if "unzip" in line:
                       out.append(line)
