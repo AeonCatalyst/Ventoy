@@ -1,3 +1,10 @@
+`VtoyShim.efi` compiled and linked cleanly, then stopped on `Section count mismatch 4 3` because `EDK2/buildedk.sh` copies Ventoy's `edk2_mod/*` overlay **after** `unzip`—overwriting the `GccBase.lds` linker script patch—and modern GNU `ld` (`--gc-sections`) discards unreferenced `.sbat` sections unless wrapped in `KEEP(*(.sbat*))`.
+
+### Updated Native Workflow (`.github/workflows/build-ventoy-x64-native.yml`)
+
+Replace your workflow file with this version, which applies the `BaseTools` and `GccBase.lds` patches **after** `edk2_mod` is copied and wraps `.sbat` in `KEEP(...)` so `VtoyShim.efi` retains all 4 required sections (`.sbat`, `.text`, `.data`, `.reloc`):
+
+```yaml
 name: Ventoy CI (Native Ubuntu Latest - x64 UEFI Only)
 
 on:
@@ -287,7 +294,6 @@ jobs:
                   out.append(line)
               grub.write_text("\n".join(out) + "\n")
 
-          # Replace GCC48 -> GCC5 recursively across EDK2 (including edk2_mod/VtoyShim.inf)
           for edk_file in Path("EDK2").rglob("*"):
               if edk_file.is_file():
                   try:
@@ -319,20 +325,20 @@ jobs:
           if edk.exists():
               raw = re.sub(r'\\\n\s*', ' ', edk.read_text())
               out = ["set -e"]
-              base = "edk2-edk2-stable201911"
               for line in raw.splitlines():
-                  if "unzip" in line:
+                  # Apply BaseTools & GccBase.lds patches AFTER edk2_mod is copied (right before make -C BaseTools)
+                  if "make -C BaseTools" in line:
+                      out.append("cat /opt/py314-shim/py314_compat.py >> BaseTools/Source/Python/sitecustomize.py")
+                      out.append("find BaseTools/Source/Python -name '*.py' -exec sed -i 's/\\.tostring()/\\.tobytes()/g; s/\\.fromstring(/\\.frombytes(/g' {} +")
+                      out.append("find BaseTools -type f -exec sed -i 's/-Werror/-Wno-error/g' {} +")
+                      out.append("sed -i 's/Source\\/Python Tests/Source\\/Python/g' BaseTools/GNUmakefile")
+                      out.append("sed -i 's/BUILD_CFLAGS =/BUILD_CFLAGS = -std=gnu17 -fcommon -fpermissive -Wno-error /g' BaseTools/Source/C/Makefiles/header.makefile")
+                      out.append("sed -i 's/BUILD_CXXFLAGS =/BUILD_CXXFLAGS = -std=gnu++14 -fpermissive -Wno-error /g' BaseTools/Source/C/Makefiles/header.makefile")
+                      out.append("sed -i 's|/DISCARD/ {|/DISCARD/ { *(.note.gnu.property)|g; s/\\*(\\.sbat\\([^)]*\\))/KEEP(*(.sbat\\1))/g' BaseTools/Scripts/GccBase.lds")
+                      out.append("sed -i 's/-Werror/-Wno-error/g; s/--fatal-warnings/--no-warn-execstack/g; s/-flto/-fno-lto/g' BaseTools/Conf/tools_def.template")
+                      out.append("sed -i 's/GCC5_X64_CC_FLAGS            =/GCC5_X64_CC_FLAGS            = -fno-lto -Wno-error -fcf-protection=none -Wa,-mrelax-relocations=no /g' BaseTools/Conf/tools_def.template")
+                      out.append("sed -i 's/GCC5_X64_DLINK_FLAGS         =/GCC5_X64_DLINK_FLAGS         = -fno-lto -Wno-error /g' BaseTools/Conf/tools_def.template")
                       out.append(line)
-                      out.append(f"cat /opt/py314-shim/py314_compat.py >> {base}/BaseTools/Source/Python/sitecustomize.py")
-                      out.append(f"find {base}/BaseTools/Source/Python -name '*.py' -exec sed -i 's/\\.tostring()/\\.tobytes()/g; s/\\.fromstring(/\\.frombytes(/g' {{}} +")
-                      out.append(f"find {base}/BaseTools -type f -exec sed -i 's/-Werror/-Wno-error/g' {{}} +")
-                      out.append(f"sed -i 's/Source\\/Python Tests/Source\\/Python/g' {base}/BaseTools/GNUmakefile")
-                      out.append(f"sed -i 's/BUILD_CFLAGS =/BUILD_CFLAGS = -std=gnu17 -fcommon -fpermissive -Wno-error /g' {base}/BaseTools/Source/C/Makefiles/header.makefile")
-                      out.append(f"sed -i 's/BUILD_CXXFLAGS =/BUILD_CXXFLAGS = -std=gnu++14 -fpermissive -Wno-error /g' {base}/BaseTools/Source/C/Makefiles/header.makefile")
-                      out.append(f"sed -i 's|/DISCARD/ {{|/DISCARD/ {{ *(.note.gnu.property)|g' {base}/BaseTools/Scripts/GccBase.lds")
-                      out.append(f"sed -i 's/-Werror/-Wno-error/g; s/--fatal-warnings/--no-warn-execstack/g; s/-flto/-fno-lto/g' {base}/BaseTools/Conf/tools_def.template")
-                      out.append(f"sed -i 's/GCC5_X64_CC_FLAGS            =/GCC5_X64_CC_FLAGS            = -fno-lto -Wno-error -fcf-protection=none -Wa,-mrelax-relocations=no /g' {base}/BaseTools/Conf/tools_def.template")
-                      out.append(f"sed -i 's/GCC5_X64_DLINK_FLAGS         =/GCC5_X64_DLINK_FLAGS         = -fno-lto -Wno-error /g' {base}/BaseTools/Conf/tools_def.template")
                       continue
                   if "edksetup.sh" in line:
                       line = line.replace(". ./edksetup.sh", "source ./edksetup.sh")
@@ -400,4 +406,50 @@ jobs:
               "$dir/VentoyGUI.aarch64" "$dir/VentoyGUI.mips64el" "$dir/VentoyGUI.i386" \
               "$dir/EFI/BOOT/BOOTAA64.EFI" "$dir/EFI/BOOT/BOOTMIPS.EFI" \
               "$dir/EFI/BOOT/BOOTIA32.EFI" "$dir/EFI/BOOT/"*ia32*
-            tar -czf "${f%-linux.tar.gz}-x64-uefi-linux.tar
+            tar -czf "${f%-linux.tar.gz}-x64-uefi-linux.tar.gz" -C "$tmp" "$(basename "$dir")"
+            rm -rf "$tmp" "$f"
+          done
+
+          for f in INSTALL/ventoy-*-windows.zip; do
+            [ -f "$f" ] || continue
+            tmp=$(mktemp -d)
+            unzip -q "$f" -d "$tmp"
+            dir=$(find "$tmp" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+            rm -rf \
+              "$dir/Ventoy2Disk_ARM64.exe" "$dir/Ventoy2Disk_ARM.exe" "$dir/Ventoy2Disk_X86.exe" \
+              "$dir/EFI/BOOT/BOOTAA64.EFI" "$dir/EFI/BOOT/BOOTMIPS.EFI" \
+              "$dir/EFI/BOOT/BOOTIA32.EFI" "$dir/EFI/BOOT/"*ia32*
+            (cd "$tmp" && zip -rq "$(basename "${f%-windows.zip}-x64-uefi-windows.zip")" "$(basename "$dir")")
+            mv "$tmp/"*-x64-uefi-windows.zip INSTALL/
+            rm -rf "$tmp" "$f"
+          done
+
+          rm -f INSTALL/ventoy-*livecd*
+          (cd INSTALL && sha256sum ventoy-* > sha256.txt)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ventoy-windows-x64-uefi
+          path: INSTALL/ventoy-*-x64-uefi-windows.zip
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ventoy-linux-x64-uefi
+          path: INSTALL/ventoy-*-x64-uefi-linux.tar.gz
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SHA256SUM
+          path: INSTALL/sha256.txt
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-log
+          path: DOC/build.log
+          if-no-files-found: ignore
+
+```
