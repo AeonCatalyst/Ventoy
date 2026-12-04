@@ -24,7 +24,7 @@ jobs:
           sudo apt-get install -y \
             build-essential gcc-multilib nasm acpica-tools bison flex \
             autopoint gettext squashfs-tools \
-            musl-tools musl-dev \
+            musl-tools musl-dev linux-libc-dev \
             uuid-dev libssl-dev zlib1g-dev libfreetype-dev \
             libdevmapper-dev libfuse-dev libpcap-dev libgtk-3-dev \
             xorriso genisoimage dos2unix autoconf automake libtool pkg-config \
@@ -53,7 +53,7 @@ jobs:
         run: |
           set -e
 
-          # 1. Python 3.14 compatibility shim (ucs-2 codec + distutils + collections.abc)
+          # 1. Python 3.14 compatibility shim for EDK2 BaseTools
           sudo mkdir -p /opt/py314-shim
           sudo tee /opt/py314-shim/py314_compat.py >/dev/null <<'EOF'
           import sys, types, time, inspect, configparser, threading, shutil, shlex, codecs
@@ -65,15 +65,12 @@ jobs:
 
           if not hasattr(time, "clock"):
               time.clock = time.perf_counter
-
           if not hasattr(inspect, "getargspec"):
               inspect.getargspec = inspect.getfullargspec
-
           if not hasattr(configparser, "SafeConfigParser"):
               configparser.SafeConfigParser = configparser.ConfigParser
           if not hasattr(configparser.ConfigParser, "readfp"):
               configparser.ConfigParser.readfp = configparser.ConfigParser.read_file
-
           if not hasattr(threading.Thread, "isAlive"):
               threading.Thread.isAlive = threading.Thread.is_alive
 
@@ -117,7 +114,7 @@ jobs:
               sys.modules["distutils.errors"] = du_err
           EOF
 
-          # 2. Global GCC/CC/G++/C++ compatibility wrappers (including -no-pie for dietlibc)
+          # 2. GCC / CC / G++ / C++ wrappers
           sudo mkdir -p /opt/modern-wrap/bin
           sudo tee /opt/modern-wrap/bin/gcc >/dev/null <<'EOF'
           #!/usr/bin/env bash
@@ -146,7 +143,7 @@ jobs:
           sudo ln -sf /opt/modern-wrap/bin/gcc /opt/modern-wrap/bin/cc
           sudo ln -sf /opt/modern-wrap/bin/g++ /opt/modern-wrap/bin/c++
 
-          # 3. Stub non-x64 cross-compilers & 32-bit dietlibc/musl targets
+          # 3. Stub non-x64 cross-compilers & tolerant strip
           sudo tee /opt/modern-wrap/bin/stub-cc >/dev/null <<'EOF'
           #!/usr/bin/env bash
           out=""
@@ -182,7 +179,7 @@ jobs:
           EOF
           sudo chmod +x /opt/modern-wrap/bin/strip
 
-          # 4. Expose Ubuntu's 64-bit musl-gcc at /usr/local/musl (stub -m32 calls)
+          # 4. Expose Ubuntu's 64-bit musl-gcc + Linux kernel UAPI headers at /usr/local/musl
           sudo mkdir -p /usr/local/musl/bin /usr/local/musl/lib /usr/local/musl/include
           sudo tee /usr/local/musl/bin/musl-gcc >/dev/null <<'EOF'
           #!/usr/bin/env bash
@@ -196,6 +193,11 @@ jobs:
           sudo chmod +x /usr/local/musl/bin/musl-gcc
           sudo ln -sf /usr/lib/x86_64-linux-musl/* /usr/local/musl/lib/ 2>/dev/null || true
           sudo ln -sf /usr/include/x86_64-linux-musl/* /usr/local/musl/include/ 2>/dev/null || true
+          sudo ln -sf /usr/include/linux /usr/local/musl/include/linux
+          sudo ln -sf /usr/include/asm-generic /usr/local/musl/include/asm-generic
+          sudo ln -sf /usr/include/x86_64-linux-gnu/asm /usr/local/musl/include/asm
+          sudo ln -sf /usr/include/mtd /usr/local/musl/include/mtd 2>/dev/null || true
+          sudo ln -sf /usr/include/scsi /usr/local/musl/include/scsi 2>/dev/null || true
 
           # 5. Build x86_64 dietlibc and stub /opt/diet32
           if [ -f DOC/dietlibc-0.34.tar.xz ] && [ ! -d /opt/diet64 ]; then
@@ -217,7 +219,6 @@ jobs:
           from pathlib import Path
           import re
 
-          # 0. Force bash shebangs and replace `sh *.sh` with `bash *.sh`
           for sh_file in Path(".").rglob("*.sh"):
               if ".git" in sh_file.parts:
                   continue
@@ -230,12 +231,10 @@ jobs:
               txt = re.sub(r'\bsh\s+([a-zA-Z0-9_./-]+\.sh)', r'bash \1', txt)
               sh_file.write_text(txt)
 
-          # 1. DOC/prepare_env.sh already handled in previous step
           prep = Path("DOC/prepare_env.sh")
           if prep.exists():
               prep.write_text("#!/usr/bin/env bash\nexit 0\n")
 
-          # 2. Fail immediately on errors and skip LiveCD ISO build
           aio = Path("INSTALL/all_in_one.sh")
           if aio.exists():
               lines = []
@@ -248,7 +247,6 @@ jobs:
               text = re.sub(r'^(#!.*\n)', r'\1set -e\n', text, count=1)
               aio.write_text(text)
 
-          # 3. GRUB2: x86_64-efi only + strip .note.gnu.property
           grub = Path("GRUB2/buildgrub.sh")
           if grub.exists():
               raw = re.sub(r'\\\n\s*', ' ', grub.read_text())
@@ -282,7 +280,6 @@ jobs:
                   out.append(line)
               grub.write_text("\n".join(out) + "\n")
 
-          # 4. EDK2: GCC48 -> GCC5, X64 only, inject py314_compat into BaseTools/Source/Python/sitecustomize.py
           for edk_file in sorted(Path("EDK2").glob("*.sh")):
               edk_file.write_text(edk_file.read_text().replace("GCC48", "GCC5"))
 
@@ -300,42 +297,112 @@ jobs:
                   'esac\n'
               )
               txt = re.sub(r'^(#!.*\n)', r'\1' + guard, txt, count=1)
-              txt = txt.replace(". ./edksetup.sh", "source ./edksetup.sh").replace(". edksetup.sh", "source ./edksetup.sh")
+              txt = txt.replace(". ./edksetup.sh", "source ./edksetup.sh")
+              txt = txt.replace(". edksetup.sh", "source ./edksetup.sh")
               edk_build.write_text(txt)
 
           edk = Path("EDK2/buildedk.sh")
           if edk.exists():
               raw = re.sub(r'\\\n\s*', ' ', edk.read_text())
               out = ["set -e"]
+              base = "edk2-edk2-stable201911"
               for line in raw.splitlines():
                   if "unzip" in line:
                       out.append(line)
-                      out.append(
-                          "cat /opt/py314-shim/py314_compat.py >> "
-                          "edk2-edk2-stable201911/BaseTools/Source/Python/sitecustomize.py"
-                      )
-                      out.append(
-                          "find edk2-edk2-stable201911/BaseTools/Source/Python -name '*.py' -exec "
-                          "sed -i 's/\\.tostring()/\\.tobytes()/g; s/\\.fromstring(/\\.frombytes(/g' {} +"
-                      )
-                      out.append(
-                          "find edk2-edk2-stable201911/BaseTools -type f -exec "
-                          "sed -i 's/-Werror/-Wno-error/g' {} +"
-                      )
-                      out.append(
-                          "sed -i 's/Source\\/Python Tests/Source\\/Python/g' "
-                          "edk2-edk2-stable201911/BaseTools/GNUmakefile"
-                      )
-                      out.append(
-                          "sed -i 's/BUILD_CFLAGS =/BUILD_CFLAGS = -std=gnu17 -fcommon -fpermissive -Wno-error /g; "
-                          "s/BUILD_CXXFLAGS =/BUILD_CXXFLAGS = -std=gnu++14 -fpermissive -Wno-error /g' "
-                          "edk2-edk2-stable201911/BaseTools/Source/C/Makefiles/header.makefile"
-                      )
-                      out.append(
-                          "sed -i 's|/DISCARD/ {|/DISCARD/ { *(.note.gnu.property)|g' "
-                          "edk2-edk2-stable201911/BaseTools/Scripts/GccBase.lds"
-                      )
-                      out.append(
-                          "sed -i 's/-Werror/-Wno-error/g; s/--fatal-warnings/--no-warn-execstack/g; s/-flto/-fno-lto/g; "
-                          "s/GCC5_X64_CC_FLAGS            =/GCC5_X64_CC_FLAGS            = -fno-lto -Wno-error -fcf-protection=none -Wa,-mrelax-relocations=no /g; "
-                          "s/GCC5_X64_DLINK_FLAGS         =/GCC5_X64_DLINK_FLAGS         = -fno-lto -
+                      out.append(f"cat /opt/py314-shim/py314_compat.py >> {base}/BaseTools/Source/Python/sitecustomize.py")
+                      out.append(f"find {base}/BaseTools/Source/Python -name '*.py' -exec sed -i 's/\\.tostring()/\\.tobytes()/g; s/\\.fromstring(/\\.frombytes(/g' {{}} +")
+                      out.append(f"find {base}/BaseTools -type f -exec sed -i 's/-Werror/-Wno-error/g' {{}} +")
+                      out.append(f"sed -i 's/Source\\/Python Tests/Source\\/Python/g' {base}/BaseTools/GNUmakefile")
+                      out.append(f"sed -i 's/BUILD_CFLAGS =/BUILD_CFLAGS = -std=gnu17 -fcommon -fpermissive -Wno-error /g' {base}/BaseTools/Source/C/Makefiles/header.makefile")
+                      out.append(f"sed -i 's/BUILD_CXXFLAGS =/BUILD_CXXFLAGS = -std=gnu++14 -fpermissive -Wno-error /g' {base}/BaseTools/Source/C/Makefiles/header.makefile")
+                      out.append(f"sed -i 's|/DISCARD/ {{|/DISCARD/ {{ *(.note.gnu.property)|g' {base}/BaseTools/Scripts/GccBase.lds")
+                      out.append(f"sed -i 's/-Werror/-Wno-error/g; s/--fatal-warnings/--no-warn-execstack/g; s/-flto/-fno-lto/g' {base}/BaseTools/Conf/tools_def.template")
+                      out.append(f"sed -i 's/GCC5_X64_CC_FLAGS            =/GCC5_X64_CC_FLAGS            = -fno-lto -Wno-error -fcf-protection=none -Wa,-mrelax-relocations=no /g' {base}/BaseTools/Conf/tools_def.template")
+                      out.append(f"sed -i 's/GCC5_X64_DLINK_FLAGS         =/GCC5_X64_DLINK_FLAGS         = -fno-lto -Wno-error /g' {base}/BaseTools/Conf/tools_def.template")
+                      continue
+                  if "edksetup.sh" in line:
+                      line = line.replace(". ./edksetup.sh", "source ./edksetup.sh")
+                      line = line.replace(". edksetup.sh", "source ./edksetup.sh")
+                      out.append(line)
+                      continue
+                  if re.search(r'\bbuild\b.*-a\s+(IA32|AARCH64|MIPS64)', line):
+                      out.append(": # skipped non-x64 EDK2 build")
+                  else:
+                      out.append(line)
+              out.append("mkdir -p INSTALL")
+              out.append("for f in BOOTIA32.EFI BOOTAA64.EFI BOOTMIPS.EFI; do [ -f INSTALL/$f ] || touch INSTALL/$f; done")
+              edk.write_text("\n".join(out) + "\n")
+
+          fat_c = Path("vtoycli/fat_io_lib/fat_filelib.c")
+          if fat_c.exists():
+              txt = fat_c.read_text()
+              if '#include "fat_format.h"' not in txt:
+                  txt = txt.replace('#include "fat_cache.h"', '#include "fat_cache.h"\n#include "fat_format.h"')
+                  fat_c.write_text(txt)
+
+          ipxe = Path("IPXE/buildipxe.sh")
+          if ipxe.exists():
+              ipxe.write_text("#!/usr/bin/env bash\nmkdir -p src/bin\ntouch ipxe.krn src/bin/ipxe.krn\n")
+
+          pack = Path("INSTALL/ventoy_pack.sh")
+          if pack.exists():
+              text = re.sub(r'\\\n\s*', ' ', pack.read_text())
+              stub_setup = (
+                  "set -e\n"
+                  "for arch in i386-pc i386-efi arm64-efi mips64el-efi; do\n"
+                  "  mkdir -p ../GRUB2/INSTALL/lib/grub/$arch\n"
+                  "  touch ../GRUB2/INSTALL/lib/grub/$arch/modinfo.sh\n"
+                  "done\n"
+                  "dd if=/dev/zero of=../GRUB2/INSTALL/lib/grub/i386-pc/boot.img bs=512 count=1 2>/dev/null\n"
+              )
+              text = re.sub(
+                  r'.*grub-mkimage[^\n]*-O\s+i386-pc[^\n]*-o\s+(\S+)[^\n]*',
+                  r'dd if=/dev/zero of=\1 bs=1K count=32 2>/dev/null',
+                  text,
+              )
+              pack.write_text(stub_setup + text)
+          PY
+
+      - name: Compile Ventoy natively
+        run: |
+          set -e
+          export PATH="/opt/modern-wrap/bin:/usr/local/musl/bin:/opt/diet64/bin:$PATH"
+          touch DOC/build.log
+          tail -n 0 -F DOC/build.log &
+          TAIL_PID=$!
+          trap 'kill $TAIL_PID 2>/dev/null || true; sleep 1' EXIT
+          (cd INSTALL && bash all_in_one.sh CI)
+
+      - name: Strip non-x64 binaries from release archives
+        run: |
+          set -e
+          for f in INSTALL/ventoy-*-linux.tar.gz; do
+            [ -f "$f" ] || continue
+            tmp=$(mktemp -d)
+            tar -xzf "$f" -C "$tmp"
+            dir=$(find "$tmp" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+            rm -rf \
+              "$dir/tool/aarch64" "$dir/tool/mips64el" "$dir/tool/i386" \
+              "$dir/VentoyGUI.aarch64" "$dir/VentoyGUI.mips64el" "$dir/VentoyGUI.i386" \
+              "$dir/EFI/BOOT/BOOTAA64.EFI" "$dir/EFI/BOOT/BOOTMIPS.EFI" \
+              "$dir/EFI/BOOT/BOOTIA32.EFI" "$dir/EFI/BOOT/"*ia32*
+            tar -czf "${f\%-linux.tar.gz}-x64-uefi-linux.tar.gz" -C "$tmp" "$(basename "$dir")"
+            rm -rf "$tmp" "$f"
+          done
+
+          for f in INSTALL/ventoy-*-windows.zip; do
+            [ -f "$f" ] || continue
+            tmp=$(mktemp -d)
+            unzip -q "$f" -d "$tmp"
+            dir=$(find "$tmp" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+            rm -rf \
+              "$dir/Ventoy2Disk_ARM64.exe" "$dir/Ventoy2Disk_ARM.exe" "$dir/Ventoy2Disk_X86.exe" \
+              "$dir/EFI/BOOT/BOOTAA64.EFI" "$dir/EFI/BOOT/BOOTMIPS.EFI" \
+              "$dir/EFI/BOOT/BOOTIA32.EFI" "$dir/EFI/BOOT/"*ia32*
+            (cd "$tmp" && zip -rq "$(basename "${f%-windows.zip}-x64-uefi-windows.zip")" "$(basename "$dir")")
+            mv "$tmp/"*-x64-uefi-windows.zip INSTALL/
+            rm -rf "$tmp" "$f"
+          done
+
+          rm -f INSTALL/ventoy-*livecd*
+          (cd INSTALL && sha256sum ventoy-* > sha256.
