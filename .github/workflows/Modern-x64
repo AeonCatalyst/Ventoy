@@ -1,0 +1,136 @@
+name: Ventoy CI (x64 UEFI Only)
+
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+    branches: [ master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Patch build scripts for x64 UEFI-only target
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          # 1. GRUB2: compile ONLY x86_64-efi (skip i386-pc Legacy BIOS, i386-efi, arm64-efi, mips64el-efi)
+          grub = Path("GRUB2/buildgrub.sh")
+          if grub.exists():
+              out, skip = [], False
+              for line in grub.read_text().splitlines():
+                  if any(a in line for a in ("arm64-efi", "mips64el-efi", "i386-efi", "i386-pc")):
+                      skip = True
+                      continue
+                  if skip:
+                      if "make install" in line or line.startswith("#build x86_64-efi"):
+                          skip = False
+                      continue
+                  out.append(line)
+              grub.write_text("\n".join(out) + "\n")
+
+          # 2. EDK2: compile ONLY X64 UEFI (BOOTX64.EFI)
+          edk = Path("EDK2/buildedk.sh")
+          if edk.exists():
+              out = [l for l in edk.read_text().splitlines() if "ia32" not in l and "aa64" not in l]
+              edk.write_text("\n".join(out) + "\n")
+
+          # 3. IPXE: skip Legacy BIOS ipxe.krn compilation
+          ipxe = Path("IPXE/buildipxe.sh")
+          if ipxe.exists():
+              ipxe.write_text("#!/bin/sh\necho 'Skipping Legacy BIOS iPXE build'\n")
+
+          # 4. Pack script: stub i386-pc boot.img/core.img and ipxe.krn so ventoy.disk.img stays valid for Ventoy2Disk
+          pack = Path("INSTALL/ventoy_pack.sh")
+          if pack.exists():
+              text = re.sub(r'\\\n\s*', ' ', pack.read_text())
+              stub_setup = (
+                  "mkdir -p ../GRUB2/INSTALL/lib/grub/i386-pc\n"
+                  "dd if=/dev/zero of=../GRUB2/INSTALL/lib/grub/i386-pc/boot.img bs=512 count=1 2>/dev/null\n"
+                  "touch ../GRUB2/INSTALL/lib/grub/i386-pc/modinfo.sh "
+                  "../GRUB2/INSTALL/lib/grub/i386-pc/dummy.mod "
+                  "../GRUB2/INSTALL/lib/grub/i386-pc/dummy.lst\n"
+              )
+              text = re.sub(
+                  r'.*grub-mkimage[^\n]*-O\s+i386-pc[^\n]*-o\s+(\S+)[^\n]*',
+                  r'dd if=/dev/zero of=\1 bs=1K count=32 2>/dev/null',
+                  text,
+              )
+              text = re.sub(
+                  r'cp\s+-[a-zA-Z]+\s+\S*ipxe\.krn\s+(\S+)',
+                  r'touch \1',
+                  text,
+              )
+              pack.write_text(stub_setup + text)
+          PY
+
+      - name: Run docker compose up
+        run: docker compose up --abort-on-container-exit
+
+      - name: Strip non-x64 binaries from release archives
+        run: |
+          set -e
+          sudo chown -R "$USER:$USER" INSTALL DOC
+
+          # Clean Linux tarball
+          for f in INSTALL/ventoy-*-linux.tar.gz; do
+            [ -f "$f" ] || continue
+            tmp=$(mktemp -d)
+            tar -xzf "$f" -C "$tmp"
+            dir=$(find "$tmp" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+            rm -rf \
+              "$dir/tool/aarch64" "$dir/tool/mips64el" "$dir/tool/i386" \
+              "$dir/VentoyGUI.aarch64" "$dir/VentoyGUI.mips64el" "$dir/VentoyGUI.i386" \
+              "$dir/EFI/BOOT/BOOTAA64.EFI" "$dir/EFI/BOOT/BOOTMIPS.EFI" \
+              "$dir/EFI/BOOT/BOOTIA32.EFI" "$dir/EFI/BOOT/"*ia32*
+            tar -czf "${f%-linux.tar.gz}-x64-uefi-linux.tar.gz" -C "$tmp" "$(basename "$dir")"
+            rm -rf "$tmp" "$f"
+          done
+
+          # Clean Windows zip
+          for f in INSTALL/ventoy-*-windows.zip; do
+            [ -f "$f" ] || continue
+            tmp=$(mktemp -d)
+            unzip -q "$f" -d "$tmp"
+            dir=$(find "$tmp" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+            rm -rf \
+              "$dir/Ventoy2Disk_ARM64.exe" "$dir/Ventoy2Disk_ARM.exe" "$dir/Ventoy2Disk_X86.exe" \
+              "$dir/EFI/BOOT/BOOTAA64.EFI" "$dir/EFI/BOOT/BOOTMIPS.EFI" \
+              "$dir/EFI/BOOT/BOOTIA32.EFI" "$dir/EFI/BOOT/"*ia32*
+            (cd "$tmp" && zip -rq "$(basename "${f%-windows.zip}-x64-uefi-windows.zip")" "$(basename "$dir")")
+            mv "$tmp/"*-x64-uefi-windows.zip INSTALL/
+            rm -rf "$tmp" "$f"
+          done
+
+          rm -f INSTALL/ventoy-*livecd*
+          (cd INSTALL && sha256sum ventoy-* > sha256.txt)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ventoy-windows-x64-uefi
+          path: INSTALL/ventoy-*-x64-uefi-windows.zip
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ventoy-linux-x64-uefi
+          path: INSTALL/ventoy-*-x64-uefi-linux.tar.gz
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SHA256SUM
+          path: INSTALL/sha256.txt
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-log
+          path: DOC/build.log
+          if-no-files-found: ignore
