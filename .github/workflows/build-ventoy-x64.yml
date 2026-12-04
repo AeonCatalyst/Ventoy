@@ -1,0 +1,33 @@
+name: Build Ventoy (x64 Only)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master, main]
+
+jobs:
+  build-x64:
+    runs-on: ubuntu-latest
+    container:
+      image: centos:7
+      options: --privileged
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache third-party source archives
+        uses: actions/cache@v4
+        with:
+          path: .build-cache
+          key: ventoy-x64-sources-v1
+
+      - name: Compile Ventoy (x86_64 UEFI + Legacy BIOS)
+        run: bash scripts/build_ventoy_x64.sh
+
+      - name: Upload x64 build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ventoy-x64-linux
+          path: dist/ventoy-*-x64-linux.tar.gz
+          if-no-files-found: error
