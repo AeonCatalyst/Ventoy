@@ -54,10 +54,10 @@ jobs:
         run: |
           set -e
 
-          # 1. Python 3.14 compatibility shim for EDK2 BaseTools (distutils + collections.abc)
+          # 1. Python 3.14 compatibility shim for EDK2 BaseTools (ucs-2 codec + distutils + collections.abc)
           sudo mkdir -p /opt/py314-shim
           sudo tee /opt/py314-shim/sitecustomize.py >/dev/null <<'EOF'
-          import sys, types, time, inspect, configparser, threading, shutil, shlex
+          import sys, types, time, inspect, configparser, threading, shutil, shlex, codecs
           import collections, collections.abc
 
           for attr in ("Iterable", "Mapping", "MutableMapping", "Sequence", "Callable", "Set", "Iterator"):
@@ -78,6 +78,27 @@ jobs:
           if not hasattr(threading.Thread, "isAlive"):
               threading.Thread.isAlive = threading.Thread.is_alive
 
+          def _ucs2_search(encoding):
+              if encoding.lower().replace("_", "-") in ("ucs-2", "ucs2"):
+                  utf16le = codecs.lookup("utf-16-le")
+                  def _encode(text, errors="strict"):
+                      for idx, ch in enumerate(text):
+                          if ord(ch) > 0xFFFF:
+                              raise UnicodeEncodeError("ucs-2", text, idx, idx + 1, "codepoint > U+FFFF")
+                      return utf16le.encode(text, errors)
+                  return codecs.CodecInfo(
+                      name="ucs-2",
+                      encode=_encode,
+                      decode=utf16le.decode,
+                      incrementalencoder=utf16le.incrementalencoder,
+                      incrementaldecoder=utf16le.incrementaldecoder,
+                      streamreader=utf16le.streamreader,
+                      streamwriter=utf16le.streamwriter,
+                  )
+              return None
+
+          codecs.register(_ucs2_search)
+
           if "distutils" not in sys.modules:
               du = types.ModuleType("distutils")
               du_util = types.ModuleType("distutils.util")
@@ -97,18 +118,22 @@ jobs:
               sys.modules["distutils.errors"] = du_err
           EOF
 
-          # 2. Global GCC/CC/G++/C++ compatibility wrappers
+          # 2. Global GCC/CC/G++/C++ compatibility wrappers (including -no-pie for dietlibc)
           sudo mkdir -p /opt/modern-wrap/bin
           sudo tee /opt/modern-wrap/bin/gcc >/dev/null <<'EOF'
           #!/usr/bin/env bash
           is_cxx=0
+          is_diet=0
           for arg in "$@"; do
             case "$arg" in
               *.cpp|*.cc|*.cxx|*.C|c++) is_cxx=1 ;;
+              -D__dietlibc__) is_diet=1 ;;
             esac
           done
           if [ "$is_cxx" -eq 1 ]; then
             exec /usr/bin/gcc -std=gnu++14 -fpermissive -fcf-protection=none -Wno-error "$@"
+          elif [ "$is_diet" -eq 1 ]; then
+            exec /usr/bin/gcc -no-pie -fno-pie -fno-stack-protector -fcf-protection=none -std=gnu17 -fcommon -fpermissive -Wno-error "$@"
           else
             exec /usr/bin/gcc -std=gnu17 -fcommon -fpermissive -fcf-protection=none -Wno-error "$@"
           fi
@@ -161,31 +186,16 @@ jobs:
           sudo ln -sf /usr/lib/x86_64-linux-musl/* /usr/local/musl/lib/ 2>/dev/null || true
           sudo ln -sf /usr/include/x86_64-linux-musl/* /usr/local/musl/include/ 2>/dev/null || true
 
-          # 5. Build x86_64 dietlibc with -no-pie, -fno-stack-protector, and -fpermissive
+          # 5. Build x86_64 dietlibc
           if [ -f DOC/dietlibc-0.34.tar.xz ] && [ ! -d /opt/diet64 ]; then
-            rm -rf /tmp/diet-build /tmp/diet-gcc-wrap
-            mkdir -p /tmp/diet-build /tmp/diet-gcc-wrap
-            cat <<'EOF' > /tmp/diet-gcc-wrap/gcc
-          #!/usr/bin/env bash
-          exec /usr/bin/gcc -no-pie -fno-pie -fno-stack-protector -fcf-protection=none -std=gnu17 -fcommon -fpermissive -Wno-error "$@"
-          EOF
-            chmod +x /tmp/diet-gcc-wrap/gcc
-
+            rm -rf /tmp/diet-build
+            mkdir -p /tmp/diet-build
             tar -xf DOC/dietlibc-0.34.tar.xz -C /tmp/diet-build
             cd /tmp/diet-build/dietlibc-0.34
-            PATH="/tmp/diet-gcc-wrap:$PATH" make -j"$(nproc)" ARCH=x86_64 prefix=/opt/diet64
-            sudo PATH="/tmp/diet-gcc-wrap:$PATH" make install ARCH=x86_64 prefix=/opt/diet64
+            PATH="/opt/modern-wrap/bin:$PATH" make -j"$(nproc)" ARCH=x86_64 prefix=/opt/diet64
+            sudo PATH="/opt/modern-wrap/bin:$PATH" make install ARCH=x86_64 prefix=/opt/diet64
             cd "$GITHUB_WORKSPACE"
-            rm -rf /tmp/diet-build /tmp/diet-gcc-wrap
-
-            sudo mv /opt/diet64/bin/diet /opt/diet64/bin/diet.real
-            sudo tee /opt/diet64/bin/diet >/dev/null <<'EOF'
-          #!/usr/bin/env bash
-          compiler="$1"
-          shift
-          exec /opt/diet64/bin/diet.real "$compiler" -no-pie -fno-pie -fno-stack-protector -fcf-protection=none -std=gnu17 -fcommon -fpermissive -Wno-error "$@"
-          EOF
-            sudo chmod +x /opt/diet64/bin/diet
+            rm -rf /tmp/diet-build
           fi
 
       - name: Patch Ventoy scripts for modern GCC, Python 3.14, and x64 UEFI-only
@@ -259,7 +269,7 @@ jobs:
                   out.append(line)
               grub.write_text("\n".join(out) + "\n")
 
-          # 4. EDK2: Skip BaseTools/Tests, force bash, exit early for non-x64 architectures
+          # 4. EDK2: GCC48 -> GCC5, X64 only, patch tools_def.template & GccBase.lds for modern GCC/Binutils
           for edk_file in sorted(Path("EDK2").glob("*.sh")):
               edk_file.write_text(edk_file.read_text().replace("GCC48", "GCC5"))
 
@@ -308,14 +318,11 @@ jobs:
                           "sed -i 's|/DISCARD/ {|/DISCARD/ { *(.note.gnu.property)|g' "
                           "edk2-edk2-stable201911/BaseTools/Scripts/GccBase.lds"
                       )
-                      continue
-                  if "edksetup.sh" in line:
-                      out.append(line.replace(". ./edksetup.sh", "source ./edksetup.sh").replace(". edksetup.sh", "source ./edksetup.sh"))
                       out.append(
-                          "sed -i 's/-Werror/-Wno-error/g; s/--fatal-warnings/--no-warn-execstack/g; "
-                          "s/GCC5_X64_CC_FLAGS            =/GCC5_X64_CC_FLAGS            = -fno-pic -fno-pie -Wno-error -fcf-protection=none -Wa,-mrelax-relocations=no /g; "
-                          "s/GCC5_X64_DLINK_FLAGS         =/GCC5_X64_DLINK_FLAGS         = -no-pie -fno-pic -fno-pie -fcf-protection=none -Wno-error /g' "
-                          "Conf/tools_def.txt 2>/dev/null || true"
+                          "sed -i 's/-Werror/-Wno-error/g; s/--fatal-warnings/--no-warn-execstack/g; s/-flto/-fno-lto/g; "
+                          "s/GCC5_X64_CC_FLAGS            =/GCC5_X64_CC_FLAGS            = -fno-lto -fno-pic -fno-pie -Wno-error -fcf-protection=none -Wa,-mrelax-relocations=no /g; "
+                          "s/GCC5_X64_DLINK_FLAGS         =/GCC5_X64_DLINK_FLAGS         = -no-pie -fno-lto -fno-pic -fno-pie -fcf-protection=none -Wno-error /g' "
+                          "edk2-edk2-stable201911/BaseTools/Conf/tools_def.template"
                       )
                       continue
                   if re.search(r'\bbuild\b.*-a\s+(IA32|AARCH64|MIPS64)', line):
