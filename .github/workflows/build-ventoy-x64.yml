@@ -13,6 +13,7 @@ jobs:
     env:
       CFLAGS: "-O2 -std=gnu17 -fcommon -fpermissive -fcf-protection=none -Wno-error"
       CXXFLAGS: "-O2 -std=gnu++14 -fpermissive -fcf-protection=none -Wno-error"
+      PYTHONPATH: "/opt/py314-shim"
 
     steps:
       - name: Checkout repository
@@ -55,7 +56,18 @@ jobs:
           from pathlib import Path
           import re
 
-          # 1. Fail loudly with tail of build.log on error, and skip LiveCD build
+          # 0. Force bash shebangs instead of /bin/sh (dash) across Ventoy build scripts
+          for sh_file in Path(".").rglob("*.sh"):
+              if ".git" in sh_file.parts:
+                  continue
+              try:
+                  txt = sh_file.read_text()
+              except UnicodeDecodeError:
+                  continue
+              if txt.startswith("#!/bin/sh"):
+                  sh_file.write_text("#!/usr/bin/env bash\n" + txt.split("\n", 1)[1])
+
+          # 1. Fail immediately on errors and skip LiveCD ISO build
           aio = Path("INSTALL/all_in_one.sh")
           if aio.exists():
               lines = []
@@ -63,21 +75,61 @@ jobs:
                   if "livecd" in line.lower() and not line.strip().startswith("#"):
                       lines.append(f": # skipped LiveCD step: {line}")
                   else:
+                      line = re.sub(r'\bsh\s+([a-zA-Z0-9_./-]+\.sh)', r'bash \1', line)
                       lines.append(line)
               text = "\n".join(lines) + "\n"
-              trap_header = (
-                  "set -e\n"
-                  "trap 'echo \"=== FAILED AT LINE $LINENO ===\"; [ -f ../DOC/build.log ] && tail -n 100 ../DOC/build.log >&2' ERR\n"
-              )
-              text = re.sub(r'^(#!.*\n)', r'\1' + trap_header, text, count=1)
+              text = re.sub(r'^(#!.*\n)', r'\1set -e\n', text, count=1)
               aio.write_text(text)
 
-          # 2. DOC/prepare_env.sh: Set up GCC/musl/diet wrappers with -fpermissive & -no-pie
+          # 2. DOC/prepare_env.sh: Python 3.14 shim + GCC/musl/diet wrappers
           prep = Path("DOC/prepare_env.sh")
           if prep.exists():
               prep.write_text("""#!/usr/bin/env bash
           set -e
 
+          # Python 3.14 compatibility shim for EDK2 BaseTools (distutils + collections.abc)
+          sudo mkdir -p /opt/py314-shim
+          sudo tee /opt/py314-shim/sitecustomize.py >/dev/null <<'PYSHIM'
+          import sys, types, time, inspect, configparser, threading, shutil, shlex
+          import collections, collections.abc
+
+          for attr in ("Iterable", "Mapping", "MutableMapping", "Sequence", "Callable", "Set", "Iterator"):
+              if not hasattr(collections, attr) and hasattr(collections.abc, attr):
+                  setattr(collections, attr, getattr(collections.abc, attr))
+
+          if not hasattr(time, "clock"):
+              time.clock = time.perf_counter
+
+          if not hasattr(inspect, "getargspec"):
+              inspect.getargspec = inspect.getfullargspec
+
+          if not hasattr(configparser, "SafeConfigParser"):
+              configparser.SafeConfigParser = configparser.ConfigParser
+          if not hasattr(configparser.ConfigParser, "readfp"):
+              configparser.ConfigParser.readfp = configparser.ConfigParser.read_file
+
+          if not hasattr(threading.Thread, "isAlive"):
+              threading.Thread.isAlive = threading.Thread.is_alive
+
+          if "distutils" not in sys.modules:
+              du = types.ModuleType("distutils")
+              du_util = types.ModuleType("distutils.util")
+              du_spawn = types.ModuleType("distutils.spawn")
+              du_err = types.ModuleType("distutils.errors")
+              du_util.split_quoted = shlex.split
+              du_spawn.find_executable = shutil.which
+              class DistutilsError(Exception): pass
+              du_err.DistutilsError = DistutilsError
+              du.util = du_util
+              du.spawn = du_spawn
+              du.errors = du_err
+              sys.modules["distutils"] = du
+              sys.modules["distutils.util"] = du_util
+              sys.modules["distutils.spawn"] = du_spawn
+              sys.modules["distutils.errors"] = du_err
+          PYSHIM
+
+          # Global GCC/G++ compatibility wrappers
           sudo mkdir -p /opt/modern-wrap/bin
           sudo tee /opt/modern-wrap/bin/gcc >/dev/null <<'WRAP'
           #!/usr/bin/env bash
@@ -138,7 +190,7 @@ jobs:
           fi
           """)
 
-          # 3. GRUB2: x86_64-efi only + strip .note.gnu.property from both .mod files and kernel.img
+          # 3. GRUB2: x86_64-efi only + strip .note.gnu.property from .mod files and kernel.img
           grub = Path("GRUB2/buildgrub.sh")
           if grub.exists():
               raw = re.sub(r'\\\n\s*', ' ', grub.read_text())
@@ -179,23 +231,20 @@ jobs:
                   out.append(line)
               grub.write_text("\n".join(out) + "\n")
 
-          # 4. EDK2: GCC48 -> GCC5, X64 only, Python 3.14 fixes, disable relax relocations & .note.gnu.property
+          # 4. EDK2: Flatten continuations, GCC48 -> GCC5, X64 only, Python 3.14 & Binutils fixes
           for edk_file in sorted(Path("EDK2").glob("*.sh")):
               edk_file.write_text(edk_file.read_text().replace("GCC48", "GCC5"))
 
           edk = Path("EDK2/buildedk.sh")
           if edk.exists():
+              raw = re.sub(r'\\\n\s*', ' ', edk.read_text())
               out = ["set -e"]
-              for line in edk.read_text().splitlines():
+              for line in raw.splitlines():
                   if "unzip" in line:
                       out.append(line)
                       out.append(
                           "find edk2-edk2-stable201911/BaseTools/Source/Python -name '*.py' -exec "
-                          "sed -i \"s/\\.tostring()/\\.tobytes()/g; s/time\\.clock()/time.perf_counter()/g; "
-                          "s/SafeConfigParser/ConfigParser/g; s/\\.readfp(/\\.read_file(/g; "
-                          "s/collections\\.Iterable/collections.abc.Iterable/g; "
-                          "s/collections\\.MutableMapping/collections.abc.MutableMapping/g; "
-                          "s/collections\\.Mapping/collections.abc.Mapping/g; "
+                          "sed -i \"s/\\.tostring()/\\.tobytes()/g; s/\\.fromstring(/\\.frombytes(/g; "
                           "s/'ucs-2'/'utf-16le'/g; s/\\\"ucs-2\\\"/\\\"utf-16le\\\"/g\" {} +"
                       )
                       out.append(
@@ -213,10 +262,11 @@ jobs:
                       )
                       continue
                   if "edksetup.sh" in line:
-                      out.append(line)
+                      out.append(line.replace(". ./edksetup.sh", "source ./edksetup.sh").replace(". edksetup.sh", "source ./edksetup.sh"))
                       out.append(
                           "sed -i 's/-Werror/-Wno-error/g; s/--fatal-warnings/--no-warn-execstack/g; "
-                          "s/GCC5_X64_CC_FLAGS            =/GCC5_X64_CC_FLAGS            = -Wno-error -fcf-protection=none -Wa,-mrelax-relocations=no /g' "
+                          "s/GCC5_X64_CC_FLAGS            =/GCC5_X64_CC_FLAGS            = -fno-pic -fno-pie -Wno-error -fcf-protection=none -Wa,-mrelax-relocations=no /g; "
+                          "s/GCC5_X64_DLINK_FLAGS         =/GCC5_X64_DLINK_FLAGS         = -no-pie /g' "
                           "Conf/tools_def.txt 2>/dev/null || true"
                       )
                       continue
@@ -265,14 +315,11 @@ jobs:
           set -e
           (cd DOC && bash prepare_env.sh)
           export PATH="/opt/modern-wrap/bin:/usr/local/musl/bin:/opt/diet64/bin:$PATH"
+          touch DOC/build.log
+          tail -n 0 -F DOC/build.log &
+          TAIL_PID=$!
+          trap 'kill $TAIL_PID 2>/dev/null || true; sleep 1' EXIT
           (cd INSTALL && bash all_in_one.sh CI)
-
-      - name: Show tail of build.log on failure
-        if: failure()
-        run: |
-          if [ -f DOC/build.log ]; then
-            tail -n 150 DOC/build.log
-          fi
 
       - name: Strip non-x64 binaries from release archives
         run: |
@@ -287,48 +334,4 @@ jobs:
               "$dir/VentoyGUI.aarch64" "$dir/VentoyGUI.mips64el" "$dir/VentoyGUI.i386" \
               "$dir/EFI/BOOT/BOOTAA64.EFI" "$dir/EFI/BOOT/BOOTMIPS.EFI" \
               "$dir/EFI/BOOT/BOOTIA32.EFI" "$dir/EFI/BOOT/"*ia32*
-            tar -czf "${f%-linux.tar.gz}-x64-uefi-linux.tar.gz" -C "$tmp" "$(basename "$dir")"
-            rm -rf "$tmp" "$f"
-          done
-
-          for f in INSTALL/ventoy-*-windows.zip; do
-            [ -f "$f" ] || continue
-            tmp=$(mktemp -d)
-            unzip -q "$f" -d "$tmp"
-            dir=$(find "$tmp" -mindepth 1 -maxdepth 1 -type d | head -n 1)
-            rm -rf \
-              "$dir/Ventoy2Disk_ARM64.exe" "$dir/Ventoy2Disk_ARM.exe" "$dir/Ventoy2Disk_X86.exe" \
-              "$dir/EFI/BOOT/BOOTAA64.EFI" "$dir/EFI/BOOT/BOOTMIPS.EFI" \
-              "$dir/EFI/BOOT/BOOTIA32.EFI" "$dir/EFI/BOOT/"*ia32*
-            (cd "$tmp" && zip -rq "$(basename "${f%-windows.zip}-x64-uefi-windows.zip")" "$(basename "$dir")")
-            mv "$tmp/"*-x64-uefi-windows.zip INSTALL/
-            rm -rf "$tmp" "$f"
-          done
-
-          rm -f INSTALL/ventoy-*livecd*
-          (cd INSTALL && sha256sum ventoy-* > sha256.txt)
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ventoy-windows-x64-uefi
-          path: INSTALL/ventoy-*-x64-uefi-windows.zip
-          if-no-files-found: error
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ventoy-linux-x64-uefi
-          path: INSTALL/ventoy-*-x64-uefi-linux.tar.gz
-          if-no-files-found: error
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: SHA256SUM
-          path: INSTALL/sha256.txt
-          if-no-files-found: error
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: build-log
-          path: DOC/build.log
-          if-no-files-found: ignore
+            tar -czf "${f%-linux.tar.gz}-x64-uefi-linux.tar.gz" -C
